@@ -1,7 +1,7 @@
 -- outdoor suite :: ENTRENCHED
 -- Version 1.1.0
--- Menu: RightShift  |  Aim key: E  |  No Drawing, no hooks, no metamethod edits.
--- Pure ScreenGui ESP + camera aim. Works on executor clients without Drawing.
+-- Menu: RightShift  |  Aim: hold E  |  Silent aim: its own tab
+-- Pure ScreenGui ESP + camera aim. No Drawing dependency.
 
 local VERSION = "1.1.0"
 
