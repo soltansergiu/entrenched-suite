@@ -1,9 +1,9 @@
 -- outdoor suite :: ENTRENCHED
--- Version 1.1.0
+-- Version 1.2.0
 -- Menu: RightShift  |  Aim: hold E  |  Silent aim: its own tab
 -- Pure ScreenGui ESP + camera aim. No Drawing dependency.
 
-local VERSION = "1.1.0"
+local VERSION = "1.2.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -61,6 +61,7 @@ local cfg = {
 	silent_team_check = true,
 	silent_visible = false,
 	silent_fov_draw = true,
+	silent_snap_mode = "Click",
 
 	esp_enabled = true,
 	esp_boxes = true,
@@ -86,7 +87,9 @@ local KEYCODES = {
 	LeftAlt = Enum.KeyCode.LeftAlt,
 }
 
-local HOOKS = type(hookmetamethod) == "function" and type(getrawmetatable) == "function"
+local HOOK_MM = type(hookmetamethod) == "function" and type(getrawmetatable) == "function"
+local HOOK_RAW = type(getrawmetatable) == "function" and type(setreadonly) == "function"
+local HOOKS = HOOK_MM or HOOK_RAW
 
 local menuOpen = false
 local aimKeyDown = false
@@ -834,6 +837,7 @@ local function buildMenu()
 	silentBuilder:slider("silent_fov", "Field of view", 20, 600, 5, "Pixels from the centre of the screen")
 	silentBuilder:slider("silent_max_dist", "Range", 50, 3000, 25, "Studs from the camera")
 	silentBuilder:slider("silent_prediction", "Prediction", 0, 0.5, 0.01, "Leads moving targets")
+	silentBuilder:dropdown("silent_snap_mode", "Snap style", { "Click", "Hold" }, "Click = bend only the shot frames, Hold = stay on target while firing")
 	silentBuilder:section("filters")
 	silentBuilder:toggle("silent_team_check", "Ignore teammates", "Uses the game team list")
 	silentBuilder:toggle("silent_visible", "Visible only", "Skip targets behind cover")
@@ -841,10 +845,12 @@ local function buildMenu()
 	local silentHeight = silentBuilder:finish()
 
 	local methodText
-	if HOOKS then
+	if HOOK_MM then
 		methodText = "Method: mouse hook. Shots bend to the target and the camera never moves."
+	elseif HOOK_RAW then
+		methodText = "Method: raw mouse hook. Shots bend to the target and the camera never moves."
 	else
-		methodText = "Method: fire snap. This executor has no mouse hooks, so the camera snaps only while you fire."
+		methodText = "Method: click snap. This executor blocks mouse hooks, so the camera bends for 3 frames around each shot, then snaps back."
 	end
 	new("TextLabel", {
 		Text = methodText,
@@ -1661,46 +1667,78 @@ local silentHookReady = false
 local silentMouse = nil
 local silentSnapRestore = nil
 local silentSnapUntil = 0
+local silentSnapFrames = 0
+local SILENT_SNAP_FRAMES = 3
+
+local function spoofMouseIndex(oldIndex, self, key)
+	if cfg.silent_enabled and silentTargetInfo ~= nil and self == silentMouse then
+		if key == "Hit" then
+			return CFrame.new(silentTargetInfo.pos)
+		elseif key == "Target" then
+			return silentTargetInfo.part
+		elseif key == "UnitRay" then
+			local cam = getCamera()
+			if cam ~= nil then
+				local origin = cam.CFrame.Position
+				local dir = silentTargetInfo.pos - origin
+				if dir.Magnitude > 0.001 then
+					return Ray.new(origin, dir.Unit)
+				end
+			end
+		end
+	end
+	if type(oldIndex) == "function" then
+		return oldIndex(self, key)
+	end
+	return nil
+end
 
 local function installSilentHook()
 	if silentHookAttempted then return silentHookReady end
 	silentHookAttempted = true
 	if not HOOKS then
-		log("info", "silent aim method: fire snap")
+		log("info", "silent aim method: click snap (no mouse hooks on this executor)")
 		return false
 	end
-	local ok = pcall(function()
-		silentMouse = LocalPlayer:GetMouse()
-		local mt = getrawmetatable(game)
-		if mt == nil then error("no metatable") end
-		local oldIndex = mt.__index
-		hookmetamethod(game, "__index", function(self, key)
-			if cfg.silent_enabled and silentTargetInfo ~= nil and self == silentMouse then
-				if key == "Hit" then
-					return CFrame.new(silentTargetInfo.pos)
-				elseif key == "Target" then
-					return silentTargetInfo.part
-				elseif key == "UnitRay" then
-					local cam = getCamera()
-					if cam ~= nil then
-						local origin = cam.CFrame.Position
-						local dir = silentTargetInfo.pos - origin
-						if dir.Magnitude > 0.001 then
-							return Ray.new(origin, dir.Unit)
-						end
-					end
-				end
-			end
-			return oldIndex(self, key)
-		end)
-	end)
-	silentHookReady = ok
-	if silentHookReady then
-		log("ok", "silent aim method: mouse hook")
-	else
-		log("warn", "mouse hook failed - silent aim using fire snap")
+	silentMouse = LocalPlayer:GetMouse()
+	local mt = nil
+	pcall(function() mt = getrawmetatable(game) end)
+	if mt == nil then
+		log("warn", "no raw metatable - silent aim using click snap")
+		return false
 	end
-	return silentHookReady
+	local oldIndex = mt.__index
+
+	if HOOK_MM then
+		local ok = pcall(function()
+			hookmetamethod(game, "__index", function(self, key)
+				return spoofMouseIndex(oldIndex, self, key)
+			end)
+		end)
+		if ok then
+			silentHookReady = true
+			log("ok", "silent aim method: mouse hook")
+			return true
+		end
+	end
+
+	if HOOK_RAW then
+		local ok = pcall(function()
+			setreadonly(mt, false)
+			mt.__index = function(self, key)
+				return spoofMouseIndex(oldIndex, self, key)
+			end
+			setreadonly(mt, true)
+		end)
+		if ok then
+			silentHookReady = true
+			log("ok", "silent aim method: raw mouse hook")
+			return true
+		end
+	end
+
+	log("warn", "mouse hook failed - silent aim using click snap")
+	return false
 end
 
 local function silentSnapTarget()
@@ -1718,6 +1756,7 @@ local function silentSnapTarget()
 		cam.CFrame = CFrame.lookAt(origin, origin + dir.Unit)
 	end)
 	silentSnapUntil = os.clock() + 0.22
+	silentSnapFrames = SILENT_SNAP_FRAMES
 	return true
 end
 
@@ -1834,16 +1873,25 @@ local function step(dt)
 		end
 
 		if not silentHookReady then
-			if silentMouseDown and silentTargetInfo ~= nil and not menuOpen then
-				silentSnapTarget()
+			if cfg.silent_snap_mode == "Hold" then
+				if silentMouseDown and silentTargetInfo ~= nil and not menuOpen then
+					silentSnapTarget()
+				end
+			elseif silentSnapFrames > 0 then
+				silentSnapFrames = silentSnapFrames - 1
 			end
 		end
 	end
 
-	if not silentHookReady and silentSnapRestore ~= nil and (os.clock() > silentSnapUntil or not cfg.silent_enabled) then
-		local restore = silentSnapRestore
-		silentSnapRestore = nil
-		pcall(function() cam.CFrame = restore end)
+	if not silentHookReady and silentSnapRestore ~= nil then
+		local clickDone = (cfg.silent_snap_mode ~= "Hold") and silentSnapFrames <= 0
+		local holdDone = (cfg.silent_snap_mode == "Hold") and not silentMouseDown and os.clock() > silentSnapUntil
+		if clickDone or holdDone or not cfg.silent_enabled then
+			local restore = silentSnapRestore
+			silentSnapRestore = nil
+			silentSnapFrames = 0
+			pcall(function() cam.CFrame = restore end)
+		end
 	end
 
 	if toastFrame ~= nil and toastFrame.Visible and os.clock() > toastUntil then
@@ -1880,8 +1928,15 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		return
 	end
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if gameProcessed then return end
 		silentMouseDown = true
 		if cfg.silent_enabled and not menuOpen and not silentHookReady then
+			if silentTargetInfo == nil then
+				local cam = getCamera()
+				if cam ~= nil then
+					silentTargetInfo = selectSilentTarget(cam, cam.CFrame.Position, cam.ViewportSize or Vector2.new(1280, 720))
+				end
+			end
 			silentSnapTarget()
 		end
 		return
