@@ -1,9 +1,9 @@
 -- outdoor suite :: ENTRENCHED
--- Version 1.3.0
+-- Version 1.3.1
 -- Menu: RightShift  |  Aim: hold E  |  Silent aim: its own tab
 -- Pure ScreenGui ESP + camera aim. No Drawing dependency.
 
-local VERSION = "1.3.0"
+local VERSION = "1.3.1"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -88,9 +88,12 @@ local KEYCODES = {
 	LeftAlt = Enum.KeyCode.LeftAlt,
 }
 
-local HOOK_MM = type(hookmetamethod) == "function" and type(getrawmetatable) == "function"
-local HOOK_RAW = type(getrawmetatable) == "function" and type(setreadonly) == "function"
-local HOOKS = HOOK_MM or HOOK_RAW
+local ENV = (getgenv and getgenv()) or _G
+local hookMM = hookmetamethod or (ENV and ENV.hookmetamethod) or nil
+local rawMeta = getrawmetatable or (ENV and ENV.getrawmetatable) or nil
+local setRO = setreadonly or (ENV and ENV.setreadonly) or nil
+local HOOK_MM = type(hookMM) == "function" and type(rawMeta) == "function"
+local HOOK_RAW = type(rawMeta) == "function"
 
 local menuOpen = false
 local aimKeyDown = false
@@ -223,6 +226,7 @@ end
 
 local menuGui = nil
 local menuWindow = nil
+local silentMethodLabel = nil
 local sframe = nil
 local statusLabel = nil
 local tabButtons = {}
@@ -854,7 +858,7 @@ local function buildMenu()
 	else
 		methodText = "Method: click snap. This executor blocks mouse hooks, so the camera bends for the shot frame only, then snaps back. Bullets follow the camera at click time."
 	end
-	new("TextLabel", {
+	silentMethodLabel = new("TextLabel", {
 		Text = methodText,
 		BackgroundTransparency = 1,
 		Size = UDim2.new(1, -14, 0, 34),
@@ -866,6 +870,7 @@ local function buildMenu()
 		TextYAlignment = Enum.TextYAlignment.Top,
 		TextWrapped = true,
 	}, silentPage)
+	silentMethodLabel.Name = "silentMethod"
 	silentPage.Size = UDim2.new(1, -10, 0, silentHeight + 40)
 
 	local espBuilder = createBuilder(espPage)
@@ -1690,55 +1695,89 @@ local function spoofMouseIndex(oldIndex, self, key)
 	end
 	if type(oldIndex) == "function" then
 		return oldIndex(self, key)
+	elseif type(oldIndex) == "table" then
+		return oldIndex[key]
 	end
 	return nil
+end
+
+local silentHookError = nil
+local silentMethodName = "click snap"
+
+local function setSilentMethod(text, color)
+	silentMethodName = text
+	if silentMethodLabel ~= nil then
+		silentMethodLabel.Text = "Method: " .. tostring(text)
+		silentMethodLabel.TextColor3 = color or THEME.muted
+	end
 end
 
 local function installSilentHook()
 	if silentHookAttempted then return silentHookReady end
 	silentHookAttempted = true
-	if not HOOKS then
-		log("info", "silent aim method: click snap (no mouse hooks on this executor)")
+	silentMouse = nil
+	pcall(function() silentMouse = LocalPlayer:GetMouse() end)
+	if silentMouse == nil then
+		silentHookError = "mouse object missing"
+		log("warn", "silent: " .. silentHookError)
+		setSilentMethod("click snap - " .. silentHookError, THEME.amber)
 		return false
 	end
-	silentMouse = LocalPlayer:GetMouse()
-	local mt = nil
-	pcall(function() mt = getrawmetatable(game) end)
-	if mt == nil then
-		log("warn", "no raw metatable - silent aim using click snap")
-		return false
-	end
-	local oldIndex = mt.__index
 
-	if HOOK_MM then
-		local ok = pcall(function()
-			hookmetamethod(game, "__index", function(self, key)
-				return spoofMouseIndex(oldIndex, self, key)
-			end)
+	if type(rawMeta) ~= "function" then
+		silentHookError = "executor exposes no raw metatable"
+		log("warn", "silent: " .. silentHookError)
+		setSilentMethod("click snap - no raw metatable on this executor", THEME.amber)
+		return false
+	end
+
+	local mt = nil
+	local mtOk, mtErr = pcall(function() mt = rawMeta(game) end)
+	if not mtOk or mt == nil then
+		silentHookError = "getrawmetatable: " .. tostring(mtOk and "returned nil" or mtErr)
+		log("warn", "silent: " .. silentHookError)
+		setSilentMethod("click snap - raw metatable blocked", THEME.amber)
+		return false
+	end
+
+	local oldIndex = mt.__index
+	local wrapped = function(self, key)
+		return spoofMouseIndex(oldIndex, self, key)
+	end
+
+	if type(hookMM) == "function" then
+		local ok, err = pcall(function()
+			hookMM(game, "__index", wrapped)
 		end)
 		if ok then
 			silentHookReady = true
+			setSilentMethod("mouse hook - camera stays still", THEME.green)
 			log("ok", "silent aim method: mouse hook")
 			return true
 		end
+		silentHookError = "hookmetamethod: " .. tostring(err)
+		log("warn", "silent: " .. silentHookError)
 	end
 
-	if HOOK_RAW then
-		local ok = pcall(function()
-			setreadonly(mt, false)
-			mt.__index = function(self, key)
-				return spoofMouseIndex(oldIndex, self, key)
-			end
-			setreadonly(mt, true)
-		end)
-		if ok then
-			silentHookReady = true
-			log("ok", "silent aim method: raw mouse hook")
-			return true
-		end
+	local ok, err = pcall(function()
+		if type(setRO) == "function" then pcall(setRO, mt, false) end
+		mt.__index = wrapped
+		if type(setRO) == "function" then pcall(setRO, mt, true) end
+	end)
+	local applied = ok and mt.__index == wrapped
+	if applied then
+		silentHookReady = true
+		setSilentMethod("raw mouse hook - camera stays still", THEME.green)
+		log("ok", "silent aim method: raw mouse hook")
+		return true
 	end
-
-	log("warn", "mouse hook failed - silent aim using click snap")
+	if not ok then
+		silentHookError = "raw patch error: " .. tostring(err)
+	else
+		silentHookError = "raw patch refused (metatable locked)"
+	end
+	log("warn", "silent: " .. tostring(silentHookError) .. " - using click snap")
+	setSilentMethod("click snap - " .. tostring(silentHookError), THEME.amber)
 	return false
 end
 
@@ -2025,6 +2064,8 @@ api.debug = function()
 		silentEnabled = cfg.silent_enabled,
 		silentMouseDown = silentMouseDown,
 		silentHook = silentHookReady,
+		silentMethod = silentMethodName,
+		silentHookError = silentHookError,
 		silentTarget = silentTargetInfo ~= nil and silentTargetInfo.player.Name or nil,
 	}
 end
