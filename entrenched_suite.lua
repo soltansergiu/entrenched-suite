@@ -1,9 +1,9 @@
 -- outdoor suite :: ENTRENCHED
--- Version 1.2.0
+-- Version 1.3.0
 -- Menu: RightShift  |  Aim: hold E  |  Silent aim: its own tab
 -- Pure ScreenGui ESP + camera aim. No Drawing dependency.
 
-local VERSION = "1.2.0"
+local VERSION = "1.3.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -62,6 +62,7 @@ local cfg = {
 	silent_visible = false,
 	silent_fov_draw = true,
 	silent_snap_mode = "Click",
+	silent_snap_frames = 1,
 
 	esp_enabled = true,
 	esp_boxes = true,
@@ -838,6 +839,7 @@ local function buildMenu()
 	silentBuilder:slider("silent_max_dist", "Range", 50, 3000, 25, "Studs from the camera")
 	silentBuilder:slider("silent_prediction", "Prediction", 0, 0.5, 0.01, "Leads moving targets")
 	silentBuilder:dropdown("silent_snap_mode", "Snap style", { "Click", "Hold" }, "Click = bend only the shot frames, Hold = stay on target while firing")
+	silentBuilder:slider("silent_snap_frames", "Snap frames", 1, 6, 1, "Frames the camera covers per shot. 1 = least visible.")
 	silentBuilder:section("filters")
 	silentBuilder:toggle("silent_team_check", "Ignore teammates", "Uses the game team list")
 	silentBuilder:toggle("silent_visible", "Visible only", "Skip targets behind cover")
@@ -850,7 +852,7 @@ local function buildMenu()
 	elseif HOOK_RAW then
 		methodText = "Method: raw mouse hook. Shots bend to the target and the camera never moves."
 	else
-		methodText = "Method: click snap. This executor blocks mouse hooks, so the camera bends for 3 frames around each shot, then snaps back."
+		methodText = "Method: click snap. This executor blocks mouse hooks, so the camera bends for the shot frame only, then snaps back. Bullets follow the camera at click time."
 	end
 	new("TextLabel", {
 		Text = methodText,
@@ -1668,7 +1670,6 @@ local silentMouse = nil
 local silentSnapRestore = nil
 local silentSnapUntil = 0
 local silentSnapFrames = 0
-local SILENT_SNAP_FRAMES = 3
 
 local function spoofMouseIndex(oldIndex, self, key)
 	if cfg.silent_enabled and silentTargetInfo ~= nil and self == silentMouse then
@@ -1756,7 +1757,7 @@ local function silentSnapTarget()
 		cam.CFrame = CFrame.lookAt(origin, origin + dir.Unit)
 	end)
 	silentSnapUntil = os.clock() + 0.22
-	silentSnapFrames = SILENT_SNAP_FRAMES
+	silentSnapFrames = math.max(1, math.floor(tonumber(cfg.silent_snap_frames) or 1))
 	return true
 end
 
