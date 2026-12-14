@@ -1,9 +1,9 @@
 -- outdoor suite :: ENTRENCHED
--- Version 1.0.0
+-- Version 1.1.0
 -- Menu: RightShift  |  Aim key: E  |  No Drawing, no hooks, no metamethod edits.
 -- Pure ScreenGui ESP + camera aim. Works on executor clients without Drawing.
 
-local VERSION = "1.0.0"
+local VERSION = "1.1.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -26,6 +26,8 @@ local THEME = {
 	accentDim = Color3.fromRGB(122, 96, 46),
 	enemy = Color3.fromRGB(255, 86, 98),
 	ally = Color3.fromRGB(96, 165, 250),
+	seen = Color3.fromRGB(96, 224, 145),
+	unseen = Color3.fromRGB(255, 72, 88),
 	text = Color3.fromRGB(236, 238, 243),
 	muted = Color3.fromRGB(138, 146, 162),
 	green = Color3.fromRGB(104, 211, 145),
@@ -51,6 +53,15 @@ local cfg = {
 	aim_fire = false,
 	aim_fov_draw = true,
 
+	silent_enabled = false,
+	silent_part = "Head",
+	silent_fov = 250,
+	silent_max_dist = 900,
+	silent_prediction = 0.10,
+	silent_team_check = true,
+	silent_visible = false,
+	silent_fov_draw = true,
+
 	esp_enabled = true,
 	esp_boxes = true,
 	esp_style = "Brackets",
@@ -58,7 +69,8 @@ local cfg = {
 	esp_names = true,
 	esp_distance = true,
 	esp_lines = true,
-	esp_line_origin = "Bottom",
+	esp_line_origin = "Top",
+	esp_visible_colors = true,
 	esp_headdot = true,
 	esp_chams = true,
 	esp_team_check = true,
@@ -74,9 +86,13 @@ local KEYCODES = {
 	LeftAlt = Enum.KeyCode.LeftAlt,
 }
 
+local HOOKS = type(hookmetamethod) == "function" and type(getrawmetatable) == "function"
+
 local menuOpen = false
 local aimKeyDown = false
 local aimToggled = false
+local silentMouseDown = false
+local showToast = nil
 local lastFire = 0
 local frameErrors = 0
 local lastFrameErrorLog = 0
@@ -133,6 +149,19 @@ local function setConfig(key, value, quiet)
 	if key == "aim_mode" or key == "aim_key" then
 		aimKeyDown = false
 		if key == "aim_mode" then aimToggled = false end
+	end
+	if (key == "aim_enabled" or key == "silent_enabled") and value == true then
+		local other = (key == "aim_enabled") and "silent_enabled" or "aim_enabled"
+		if cfg[other] == true then
+			cfg[other] = false
+			local otherSync = syncers[other]
+			if otherSync then pcall(otherSync, false) end
+			local which = (key == "aim_enabled") and "camera aimbot on - silent aim disabled" or "silent aim on - camera aimbot disabled"
+			log("warn", "only one aim type at a time: " .. which)
+			if showToast ~= nil then
+				showToast("ONE AIM TYPE AT A TIME", THEME.amber)
+			end
+		end
 	end
 	local sync = syncers[key]
 	if sync then pcall(sync, value) end
@@ -706,14 +735,15 @@ local function buildMenu()
 	}, menuWindow)
 
 	makeTab("aim", "AIMBOT", 0, sidebar)
-	makeTab("esp", "VISUALS", 42, sidebar)
-	makeTab("log", "ACTIVITY", 84, sidebar)
+	makeTab("silent", "SILENT AIM", 42, sidebar)
+	makeTab("esp", "VISUALS", 84, sidebar)
+	makeTab("log", "ACTIVITY", 126, sidebar)
 
 	local navLabel = new("TextLabel", {
-		Text = "TARGETING  /  DRAWING  /  LOG",
+		Text = "AIM  /  SILENT  /  DRAWING  /  LOG",
 		BackgroundTransparency = 1,
 		Size = UDim2.new(0, 122, 0, 12),
-		Position = UDim2.new(0, 22, 0, 132),
+		Position = UDim2.new(0, 22, 0, 180),
 		Font = Enum.Font.Gotham,
 		TextSize = 9,
 		TextColor3 = THEME.stroke,
@@ -759,6 +789,13 @@ local function buildMenu()
 		Visible = false,
 	}, sframe)
 	espPage.Name = "espPage"
+	local silentPage = new("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -10, 0, 0),
+		Position = UDim2.new(0, 0, 0, 0),
+		Visible = false,
+	}, sframe)
+	silentPage.Name = "silentPage"
 	local logPage = new("Frame", {
 		BackgroundTransparency = 1,
 		Size = UDim2.new(1, -10, 0, 0),
@@ -768,6 +805,7 @@ local function buildMenu()
 	logPage.Name = "logPage"
 
 	pages.aim = aimPage
+	pages.silent = silentPage
 	pages.esp = espPage
 	pages.log = logPage
 
@@ -789,16 +827,50 @@ local function buildMenu()
 	aimBuilder:toggle("aim_fire", "Auto fire", "Clicks when the crosshair is on target")
 	aimBuilder:finish()
 
+	local silentBuilder = createBuilder(silentPage)
+	silentBuilder:section("silent aim")
+	silentBuilder:toggle("silent_enabled", "Enable silent aim", "Spoofs shots at the target. Disables camera aimbot.")
+	silentBuilder:dropdown("silent_part", "Hit part", { "Head", "UpperTorso", "Torso", "HumanoidRootPart" }, "Part to redirect shots into")
+	silentBuilder:slider("silent_fov", "Field of view", 20, 600, 5, "Pixels from the centre of the screen")
+	silentBuilder:slider("silent_max_dist", "Range", 50, 3000, 25, "Studs from the camera")
+	silentBuilder:slider("silent_prediction", "Prediction", 0, 0.5, 0.01, "Leads moving targets")
+	silentBuilder:section("filters")
+	silentBuilder:toggle("silent_team_check", "Ignore teammates", "Uses the game team list")
+	silentBuilder:toggle("silent_visible", "Visible only", "Skip targets behind cover")
+	silentBuilder:toggle("silent_fov_draw", "Draw FOV ring", "Circle around the silent aim area")
+	local silentHeight = silentBuilder:finish()
+
+	local methodText
+	if HOOKS then
+		methodText = "Method: mouse hook. Shots bend to the target and the camera never moves."
+	else
+		methodText = "Method: fire snap. This executor has no mouse hooks, so the camera snaps only while you fire."
+	end
+	new("TextLabel", {
+		Text = methodText,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -14, 0, 34),
+		Position = UDim2.new(0, 4, 0, silentHeight),
+		Font = Enum.Font.Gotham,
+		TextSize = 10,
+		TextColor3 = THEME.muted,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		TextWrapped = true,
+	}, silentPage)
+	silentPage.Size = UDim2.new(1, -10, 0, silentHeight + 40)
+
 	local espBuilder = createBuilder(espPage)
 	espBuilder:section("visuals")
 	espBuilder:toggle("esp_enabled", "Enable ESP", "Screen overlay markers for players")
 	espBuilder:toggle("esp_boxes", "Boxes", "Corner brackets or full outline")
 	espBuilder:dropdown("esp_style", "Box style", { "Brackets", "Full" }, "Corner brackets or a full rectangle")
+	espBuilder:toggle("esp_visible_colors", "Seen colours", "Green when visible, red behind cover")
 	espBuilder:toggle("esp_health", "Health bar", "Vertical bar beside the box")
 	espBuilder:toggle("esp_names", "Names", "Player name above the box")
 	espBuilder:toggle("esp_distance", "Distance", "Studs below the box")
 	espBuilder:toggle("esp_lines", "Snaplines", "Line from the screen edge to the target")
-	espBuilder:dropdown("esp_line_origin", "Line origin", { "Bottom", "Center" }, "Where snaplines start")
+	espBuilder:dropdown("esp_line_origin", "Line origin", { "Top", "Bottom", "Center" }, "Where snaplines start")
 	espBuilder:toggle("esp_headdot", "Head dot", "Dot on the head position")
 	espBuilder:toggle("esp_chams", "Highlights", "Player model highlight")
 	espBuilder:toggle("esp_team_check", "Ignore teammates", "Uses the game team list")
@@ -909,8 +981,21 @@ local markerFolder = nil
 local fovRing = nil
 local fovStroke = nil
 local espPool = {}
+local toastFrame = nil
+local toastText = nil
+local toastUntil = 0
+local ensureOverlay = nil
 
-local function ensureOverlay()
+function showToast(text, color)
+	ensureOverlay()
+	if toastFrame == nil then return end
+	toastText.Text = tostring(text)
+	toastText.TextColor3 = color or THEME.amber
+	toastFrame.Visible = true
+	toastUntil = os.clock() + 2.2
+end
+
+function ensureOverlay()
 	if overlayGui ~= nil and overlayGui.Parent ~= nil then return end
 	local playerGui = getPlayerGui()
 	if playerGui == nil then return end
@@ -936,6 +1021,27 @@ local function ensureOverlay()
 	new("UICorner", { CornerRadius = UDim.new(1, 0) }, fovRing)
 	fovRing.Name = "fovRing"
 	fovStroke = addStroke(fovRing, THEME.accent, 1.5, 0.35)
+
+	toastFrame = roundCorner(new("Frame", {
+		BackgroundColor3 = THEME.bg,
+		BackgroundTransparency = 0.05,
+		Size = UDim2.new(0, 330, 0, 34),
+		Position = UDim2.new(0.5, -165, 0, 74),
+		BorderSizePixel = 0,
+		Visible = false,
+	}, overlayGui), 8)
+	toastFrame.Name = "toast"
+	addStroke(toastFrame, THEME.accentDim, 1, 0.15)
+	toastText = new("TextLabel", {
+		Text = "",
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -20, 1, 0),
+		Position = UDim2.new(0, 10, 0, 0),
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		TextColor3 = THEME.amber,
+		TextXAlignment = Enum.TextXAlignment.Center,
+	}, toastFrame)
 end
 
 local function makeMarker(player)
@@ -1110,7 +1216,12 @@ local function updateMarkers(entries, viewport)
 		end
 		visibleCount = visibleCount + 1
 
-		local color = markerColor(entry)
+		local color
+		if cfg.esp_visible_colors then
+			color = entry.visible and THEME.seen or THEME.unseen
+		else
+			color = markerColor(entry)
+		end
 		local topX, topY = entry.top.X, entry.top.Y
 		local botX, botY = entry.bottom.X, entry.bottom.Y
 		local left = math.min(topX, botX)
@@ -1171,16 +1282,24 @@ local function updateMarkers(entries, viewport)
 		local showLine = cfg.esp_lines == true
 		marker.line.Visible = showLine
 		if showLine then
-			local startX, startY
-			if cfg.esp_line_origin == "Center" then
+			local startX, startY, endX, endY
+			local origin = cfg.esp_line_origin
+			if origin == "Top" then
+				startX = viewport.X * 0.5
+				startY = 0
+				endX = centerX
+				endY = boxTop
+			elseif origin == "Center" then
 				startX = viewport.X * 0.5
 				startY = viewport.Y * 0.5
+				endX = centerX
+				endY = boxTop + height * 0.5
 			else
 				startX = viewport.X * 0.5
 				startY = viewport.Y
+				endX = centerX
+				endY = boxBottom
 			end
-			local endX = centerX
-			local endY = boxBottom
 			local dx = endX - startX
 			local dy = endY - startY
 			local length = math.sqrt(dx * dx + dy * dy)
@@ -1226,12 +1345,13 @@ local function updateMarkers(entries, viewport)
 	markerCount = visibleCount
 
 	if fovRing ~= nil then
-		local showRing = cfg.aim_enabled and cfg.aim_fov_draw and not menuOpen
-		fovRing.Visible = showRing and true or false
-		if showRing then
-			local size = cfg.aim_fov * 2
-			fovRing.Size = UDim2.fromOffset(size, size)
-			fovStroke.Color = THEME.accent
+		local showAim = cfg.aim_enabled and cfg.aim_fov_draw and not menuOpen
+		local showSilent = cfg.silent_enabled and cfg.silent_fov_draw and not menuOpen
+		fovRing.Visible = (showAim or showSilent) and true or false
+		if showAim or showSilent then
+			local radius = showAim and cfg.aim_fov or cfg.silent_fov
+			fovRing.Size = UDim2.fromOffset(radius * 2, radius * 2)
+			fovStroke.Color = showAim and THEME.accent or THEME.unseen
 		end
 	end
 end
@@ -1247,6 +1367,7 @@ function setMenu(open)
 	end
 	if menuOpen then
 		aimKeyDown = false
+		silentMouseDown = false
 	end
 end
 
@@ -1323,8 +1444,8 @@ local AIM_PART_ORDER = {
 	HumanoidRootPart = { "HumanoidRootPart", "Torso", "UpperTorso", "Head" },
 }
 
-local function findAimPart(char)
-	local order = AIM_PART_ORDER[cfg.aim_part] or AIM_PART_ORDER.Head
+local function findAimPart(char, mode)
+	local order = AIM_PART_ORDER[mode or cfg.aim_part] or AIM_PART_ORDER.Head
 	for _, name in ipairs(order) do
 		local part = findPart(char, name)
 		if part ~= nil then return part end
@@ -1360,6 +1481,19 @@ local function isVisible(camPos, aimPos, targetChar)
 	end)
 	if not ok then return true end
 	return hit == nil
+end
+
+local visCache = {}
+
+local function cachedVisible(player, camPos, targetPos, char)
+	local now = os.clock()
+	local cached = visCache[player]
+	if cached ~= nil and now - cached.time < 0.12 then
+		return cached.value
+	end
+	local value = isVisible(camPos, targetPos, char)
+	visCache[player] = { time = now, value = value }
+	return value
 end
 
 local function project(cam, position)
@@ -1404,6 +1538,7 @@ local function collectESP(cam, camPos, viewport)
 									head = headScreen,
 									dist = distance,
 									ally = sameTeam(player),
+									visible = cachedVisible(player, camPos, headPos, char),
 								}
 							end
 						end
@@ -1415,7 +1550,7 @@ local function collectESP(cam, camPos, viewport)
 	return entries
 end
 
-local function selectAimTarget(cam, camPos, viewport)
+local function pickTarget(cam, camPos, viewport, partMode, fov, maxRange, priority, teamCheck, visibleOnly)
 	local centerX = viewport.X * 0.5
 	local centerY = viewport.Y * 0.5
 	local best = nil
@@ -1423,13 +1558,13 @@ local function selectAimTarget(cam, camPos, viewport)
 
 	for _, player in ipairs(Players:GetPlayers()) do
 		local include = (player ~= LocalPlayer)
-		if include and cfg.aim_team_check and sameTeam(player) then
+		if include and teamCheck and sameTeam(player) then
 			include = false
 		end
 		if include then
 			local char, hum = getCharacter(player)
 			if char ~= nil then
-				local part = findAimPart(char)
+				local part = findAimPart(char, partMode)
 				if part ~= nil then
 					local pos = partPosition(part)
 					if pos ~= nil then
@@ -1439,18 +1574,18 @@ local function selectAimTarget(cam, camPos, viewport)
 							local dy = screen.Y - centerY
 							local screenDist = math.sqrt(dx * dx + dy * dy)
 							local worldDist = (pos - camPos).Magnitude
-							local inFov = (cfg.aim_fov <= 0) or (screenDist <= cfg.aim_fov)
-							local inRange = worldDist <= (tonumber(cfg.aim_max_dist) or 700)
+							local inFov = (fov <= 0) or (screenDist <= fov)
+							local inRange = worldDist <= (tonumber(maxRange) or 700)
 							if inFov and inRange then
-								local visible = true
-								if cfg.aim_visible then
-									visible = isVisible(camPos, pos, char)
+								local pass = true
+								if visibleOnly then
+									pass = isVisible(camPos, pos, char)
 								end
-								if visible then
+								if pass then
 									local score
-									if cfg.aim_priority == "Distance" then
+									if priority == "Distance" then
 										score = worldDist
-									elseif cfg.aim_priority == "Low HP" then
+									elseif priority == "Low HP" then
 										score = tonumber(hum.Health) or 100
 									else
 										score = screenDist
@@ -1478,6 +1613,22 @@ local function selectAimTarget(cam, camPos, viewport)
 	return best
 end
 
+local function selectAimTarget(cam, camPos, viewport)
+	return pickTarget(
+		cam, camPos, viewport,
+		cfg.aim_part, cfg.aim_fov, cfg.aim_max_dist,
+		cfg.aim_priority, cfg.aim_team_check, cfg.aim_visible
+	)
+end
+
+local function selectSilentTarget(cam, camPos, viewport)
+	return pickTarget(
+		cam, camPos, viewport,
+		cfg.silent_part, cfg.silent_fov, cfg.silent_max_dist,
+		"FOV", cfg.silent_team_check, cfg.silent_visible
+	)
+end
+
 ----------------------------------------------------------------------
 -- fire helper
 ----------------------------------------------------------------------
@@ -1498,6 +1649,76 @@ local function fireClick()
 		if pcall(fn) then return true end
 	end
 	return false
+end
+
+----------------------------------------------------------------------
+-- silent aim
+----------------------------------------------------------------------
+local silentTargetInfo = nil
+local lastSilentTarget = nil
+local silentHookAttempted = false
+local silentHookReady = false
+local silentMouse = nil
+local silentSnapRestore = nil
+local silentSnapUntil = 0
+
+local function installSilentHook()
+	if silentHookAttempted then return silentHookReady end
+	silentHookAttempted = true
+	if not HOOKS then
+		log("info", "silent aim method: fire snap")
+		return false
+	end
+	local ok = pcall(function()
+		silentMouse = LocalPlayer:GetMouse()
+		local mt = getrawmetatable(game)
+		if mt == nil then error("no metatable") end
+		local oldIndex = mt.__index
+		hookmetamethod(game, "__index", function(self, key)
+			if cfg.silent_enabled and silentTargetInfo ~= nil and self == silentMouse then
+				if key == "Hit" then
+					return CFrame.new(silentTargetInfo.pos)
+				elseif key == "Target" then
+					return silentTargetInfo.part
+				elseif key == "UnitRay" then
+					local cam = getCamera()
+					if cam ~= nil then
+						local origin = cam.CFrame.Position
+						local dir = silentTargetInfo.pos - origin
+						if dir.Magnitude > 0.001 then
+							return Ray.new(origin, dir.Unit)
+						end
+					end
+				end
+			end
+			return oldIndex(self, key)
+		end)
+	end)
+	silentHookReady = ok
+	if silentHookReady then
+		log("ok", "silent aim method: mouse hook")
+	else
+		log("warn", "mouse hook failed - silent aim using fire snap")
+	end
+	return silentHookReady
+end
+
+local function silentSnapTarget()
+	if silentHookReady or silentTargetInfo == nil then return false end
+	local cam = getCamera()
+	if cam == nil then return false end
+	local pos = silentTargetInfo.pos + partVelocity(silentTargetInfo.part) * (tonumber(cfg.silent_prediction) or 0)
+	local origin = cam.CFrame.Position
+	local dir = pos - origin
+	if dir.Magnitude < 0.01 then return false end
+	if silentSnapRestore == nil then
+		silentSnapRestore = cam.CFrame
+	end
+	pcall(function()
+		cam.CFrame = CFrame.lookAt(origin, origin + dir.Unit)
+	end)
+	silentSnapUntil = os.clock() + 0.22
+	return true
 end
 
 ----------------------------------------------------------------------
@@ -1529,6 +1750,14 @@ local function step(dt)
 	local viewport = cam.ViewportSize or Vector2.new(1280, 720)
 	local camCFrame = cam.CFrame
 	local camPos = camCFrame.Position
+
+	if cfg.silent_enabled and not silentHookAttempted then
+		installSilentHook()
+	end
+	silentTargetInfo = nil
+	if cfg.silent_enabled then
+		silentTargetInfo = selectSilentTarget(cam, camPos, viewport)
+	end
 
 	local espEntries = {}
 	if cfg.esp_enabled then
@@ -1590,6 +1819,37 @@ local function step(dt)
 		end
 	end
 
+	if cfg.silent_enabled then
+		if silentTargetInfo ~= nil then
+			status.aim = "silent " .. tostring(silentTargetInfo.player.Name)
+			status.locked = silentTargetInfo.player.Name
+			if lastSilentTarget ~= silentTargetInfo.player then
+				lastSilentTarget = silentTargetInfo.player
+				log("info", "silent target " .. tostring(silentTargetInfo.player.Name))
+			end
+		else
+			status.aim = "silent search"
+			status.locked = nil
+			lastSilentTarget = nil
+		end
+
+		if not silentHookReady then
+			if silentMouseDown and silentTargetInfo ~= nil and not menuOpen then
+				silentSnapTarget()
+			end
+		end
+	end
+
+	if not silentHookReady and silentSnapRestore ~= nil and (os.clock() > silentSnapUntil or not cfg.silent_enabled) then
+		local restore = silentSnapRestore
+		silentSnapRestore = nil
+		pcall(function() cam.CFrame = restore end)
+	end
+
+	if toastFrame ~= nil and toastFrame.Visible and os.clock() > toastUntil then
+		toastFrame.Visible = false
+	end
+
 	updateStatusLabel()
 end
 
@@ -1619,6 +1879,13 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		setMenu(false)
 		return
 	end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		silentMouseDown = true
+		if cfg.silent_enabled and not menuOpen and not silentHookReady then
+			silentSnapTarget()
+		end
+		return
+	end
 	if gameProcessed then return end
 	if KEYCODES[cfg.aim_key] ~= input.KeyCode then return end
 	if cfg.aim_mode == "Toggle" then
@@ -1630,6 +1897,9 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 end)
 
 UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		silentMouseDown = false
+	end
 	if KEYCODES[cfg.aim_key] == input.KeyCode then
 		aimKeyDown = false
 	end
@@ -1696,6 +1966,10 @@ api.debug = function()
 		menuOpen = menuOpen,
 		mode = cfg.aim_mode,
 		enabled = cfg.aim_enabled,
+		silentEnabled = cfg.silent_enabled,
+		silentMouseDown = silentMouseDown,
+		silentHook = silentHookReady,
+		silentTarget = silentTargetInfo ~= nil and silentTargetInfo.player.Name or nil,
 	}
 end
 
